@@ -36,6 +36,10 @@ public final class HostedAUInstrument: Instrument, InstrumentTarget, Automatable
     private var renderBlock: AURenderBlock?
     private var midiBlock: AUScheduleMIDIEventBlock?
     public private(set) var ready = false
+    /// PDC: cached `AUAudioUnit.latency` in samples, re-read every 64 render polls
+    /// (out-of-process units answer over XPC, so don't query it every block).
+    fileprivate var cachedLatencySamples = 0
+    fileprivate var latencyPollCountdown = 0
 
     public init?(pluginName: String, sampleRate: Double, maxFrames: Int = 4096) {
         self.name = pluginName
@@ -670,6 +674,10 @@ public final class HostedAUAudioEffect: AudioEffect {
     private var inputABL: UnsafeMutableAudioBufferListPointer
     private var renderBlock: AURenderBlock?
     public private(set) var ready = false
+    /// PDC: cached `AUAudioUnit.latency` in samples, re-read every 64 render polls
+    /// (out-of-process units answer over XPC, so don't query it every block).
+    fileprivate var cachedLatencySamples = 0
+    fileprivate var latencyPollCountdown = 0
 
     public init?(pluginName: String, sampleRate: Double, maxFrames: Int = 4096) {
         self.name = pluginName
@@ -818,6 +826,32 @@ public final class HostedAUAudioEffect: AudioEffect {
     }
 
     public func reset() { sampleTime = 0 }
+}
+
+// MARK: - Plug-in delay compensation
+
+extension HostedAUInstrument: LatencyReporting {
+    public var latencySamples: Int {
+        if latencyPollCountdown <= 0 {
+            latencyPollCountdown = 64
+            let seconds = ready ? au.latency : 0
+            cachedLatencySamples = seconds.isFinite ? max(0, Int((seconds * sampleRate).rounded())) : 0
+        }
+        latencyPollCountdown -= 1
+        return cachedLatencySamples
+    }
+}
+
+extension HostedAUAudioEffect: LatencyReporting {
+    public var latencySamples: Int {
+        if latencyPollCountdown <= 0 {
+            latencyPollCountdown = 64
+            let seconds = ready ? au.latency : 0
+            cachedLatencySamples = seconds.isFinite ? max(0, Int((seconds * sampleRate).rounded())) : 0
+        }
+        latencyPollCountdown -= 1
+        return cachedLatencySamples
+    }
 }
 
 #endif

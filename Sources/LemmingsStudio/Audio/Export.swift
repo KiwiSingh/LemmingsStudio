@@ -92,9 +92,12 @@ public final class OfflineRenderer {
             guard let buffer = AVAudioPCMBuffer(pcmFormat: av.manualRenderingFormat, frameCapacity: maxFrames) else {
                 throw ExportError.renderFailed("buffer")
             }
+            // PDC: the mix lags the timeline by `pdc` samples; render it and drop it below.
+            let pdc = engine.computeLatencies()
+            let fullLength = total + pdc
             var rendered = 0
-            while rendered < total {
-                let n = AVAudioFrameCount(min(Int(maxFrames), total - rendered))
+            while rendered < fullLength {
+                let n = AVAudioFrameCount(min(Int(maxFrames), fullLength - rendered))
                 let status = try av.renderOffline(n, to: buffer)
                 if status == .success || status == .insufficientDataFromInputNode {
                     let frames = Int(buffer.frameLength)
@@ -111,9 +114,13 @@ public final class OfflineRenderer {
                         }
                     }
                     rendered += frames
-                    progress?(min(0.92, Double(rendered) / Double(max(1, total)) * 0.92))
+                    progress?(min(0.92, Double(rendered) / Double(max(1, fullLength)) * 0.92))
                     if frames == 0 { break }
                 } else { break }
+            }
+            if pdc > 0 {
+                outL.removeFirst(min(pdc, outL.count))
+                outR.removeFirst(min(pdc, outR.count))
             }
         }
         engine.transport.stop(at: savedPlayStartBeat)

@@ -254,6 +254,18 @@ final class VisionAudioEngine {
     private var hostedAudioUnit: AVAudioUnit?
     private var hostedAudioUnitKind: VisionAudioUnitKind?
 
+    // Plug-in delay compensation (see VisionDelayCompensation.swift)
+    var pdcEnabled = true { didSet { updateDelayCompensation() } }
+    /// Total compensation currently applied (stage 1 + stage 2), in samples.
+    private(set) var pdcLatencySamples = 0
+    private let liveSourcePDC = VisionPDCDelayNode()
+    private let hostedInstrumentPDC = VisionPDCDelayNode()
+    private let masterBranchPDC = VisionPDCDelayNode()
+    private let returnAPDC = VisionPDCDelayNode()
+    private let returnBPDC = VisionPDCDelayNode()
+    private var projectTrackPDC: [Int: VisionPDCDelayNode] = [:]
+    private var hostedInstrumentPDCAttached = false
+
 
     private(set) var isRunning = false
     private var graphConfigured = false
@@ -330,18 +342,23 @@ final class VisionAudioEngine {
             engine.attach(returnBMixer)
             engine.attach(returnADelay)
             engine.attach(returnBReverb)
+            for pdc in [liveSourcePDC, masterBranchPDC, returnAPDC, returnBPDC] { engine.attach(pdc.node) }
 
-            engine.connect(source, to: synthMixer, format: nil)
+            engine.connect(source, to: liveSourcePDC.node, format: nil)
+            engine.connect(liveSourcePDC.node, to: synthMixer, format: nil)
             engine.connect(synthMixer, to: stockFilter, format: nil)
             engine.connect(stockFilter, to: stockCrusher, format: nil)
             engine.connect(stockCrusher, to: stockDrive, format: nil)
             engine.connect(stockDrive, to: eq, format: nil)
             engine.connect(eq, to: delay, format: nil)
             engine.connect(delay, to: reverb, format: nil)
-            engine.connect(reverb, to: engine.mainMixerNode, format: nil)
-            engine.connect(returnAMixer, to: returnADelay, format: nil)
+            engine.connect(reverb, to: masterBranchPDC.node, format: nil)
+            engine.connect(masterBranchPDC.node, to: engine.mainMixerNode, format: nil)
+            engine.connect(returnAMixer, to: returnAPDC.node, format: nil)
+            engine.connect(returnAPDC.node, to: returnADelay, format: nil)
             engine.connect(returnADelay, to: engine.mainMixerNode, format: nil)
-            engine.connect(returnBMixer, to: returnBReverb, format: nil)
+            engine.connect(returnBMixer, to: returnBPDC.node, format: nil)
+            engine.connect(returnBPDC.node, to: returnBReverb, format: nil)
             engine.connect(returnBReverb, to: engine.mainMixerNode, format: nil)
             installMeter(on: engine.mainMixerNode, key: "master")
             installMeter(on: returnAMixer, key: "return-a")
@@ -351,6 +368,7 @@ final class VisionAudioEngine {
 
         try engine.start()
         isRunning = true
+        updateDelayCompensation()
     }
 
     func stop() {
@@ -423,6 +441,8 @@ final class VisionAudioEngine {
         projectTrackDrives.removeAll()
         projectTrackDelays.removeAll()
         projectTrackReverbs.removeAll()
+        for pdc in projectTrackPDC.values { engine.disconnectNodeOutput(pdc.node); engine.detach(pdc.node) }
+        projectTrackPDC.removeAll()
         for source in projectTrackSources.values { engine.disconnectNodeOutput(source); engine.detach(source) }
         projectTrackSources.removeAll()
         projectTrackVoiceBanks.removeAll()
@@ -520,7 +540,13 @@ final class VisionAudioEngine {
             engine.connect(crusher, to: drive, format: nil)
             engine.connect(drive, to: trackDelay, format: nil)
             engine.connect(trackDelay, to: trackReverb, format: nil)
-            engine.connect(trackReverb, to: points, fromBus: 0, format: nil)
+            // PDC: compensation sits before the fan-out so master, sends and direct-to-return
+            // outputs of this track all receive the same alignment.
+            let trackPDC = VisionPDCDelayNode()
+            engine.attach(trackPDC.node)
+            projectTrackPDC[trackIndex] = trackPDC
+            engine.connect(trackReverb, to: trackPDC.node, format: nil)
+            engine.connect(trackPDC.node, to: points, fromBus: 0, format: nil)
 
             let rack = track.stockFXRack ?? .defaults
             for parameter in VisionStockFXParameterRegistry.all {
@@ -576,6 +602,7 @@ final class VisionAudioEngine {
                 clipPlayers.append(player)
             }
         }
+        updateDelayCompensation()
     }
     func hostAudioUnit(_ unit: AVAudioUnit, kind: VisionAudioUnitKind) throws {
         let wasRunning = engine.isRunning
@@ -585,7 +612,12 @@ final class VisionAudioEngine {
         engine.attach(unit)
         switch kind {
         case .instrument, .generator:
-            engine.connect(unit, to: synthMixer, format: nil)
+            if !hostedInstrumentPDCAttached {
+                engine.attach(hostedInstrumentPDC.node)
+                hostedInstrumentPDCAttached = true
+            }
+            engine.connect(unit, to: hostedInstrumentPDC.node, format: nil)
+            engine.connect(hostedInstrumentPDC.node, to: synthMixer, format: nil)
         case .effect, .other:
             engine.disconnectNodeOutput(synthMixer)
             engine.connect(synthMixer, to: unit, format: nil)
@@ -593,6 +625,7 @@ final class VisionAudioEngine {
         }
         hostedAudioUnit = unit
         hostedAudioUnitKind = kind
+        updateDelayCompensation()
         if wasRunning { try engine.start() }
     }
 
@@ -604,6 +637,7 @@ final class VisionAudioEngine {
         if wasRunning { engine.pause() }
         engine.disconnectNodeOutput(unit)
         engine.disconnectNodeInput(unit)
+        if hostedInstrumentPDCAttached { engine.disconnectNodeOutput(hostedInstrumentPDC.node) }
         if hostedAudioUnitKind == .effect || hostedAudioUnitKind == .other {
             engine.disconnectNodeOutput(synthMixer)
             engine.connect(synthMixer, to: stockFilter, format: nil)
@@ -611,6 +645,7 @@ final class VisionAudioEngine {
         engine.detach(unit)
         hostedAudioUnit = nil
         hostedAudioUnitKind = nil
+        updateDelayCompensation()
         if restart && wasRunning { try? engine.start() }
     }
 
@@ -732,6 +767,48 @@ final class VisionAudioEngine {
     func meterSnapshot(key: String) -> (peak: Float, rms: Float) {
         let v = meterBoxes[key]?.snapshot() ?? (0, 0)
         return (v.0, v.1)
+    }
+
+    // MARK: Plug-in delay compensation
+
+    /// Re-solve both compensation stages from the current graph's node latencies.
+    /// Called when the project graph is (re)scheduled and when an AUv3 is hosted or
+    /// removed; call it again if a hosted plug-in changes its reported latency.
+    func updateDelayCompensation() {
+        let sampleRate = engine.outputNode.outputFormat(forBus: 0).sampleRate
+        let all = [liveSourcePDC, hostedInstrumentPDC, masterBranchPDC, returnAPDC, returnBPDC] + Array(projectTrackPDC.values)
+        guard pdcEnabled else {
+            for pdc in all { pdc.set(samples: 0, sampleRate: sampleRate) }
+            pdcLatencySamples = 0
+            return
+        }
+        // Stage 1: align everything entering the fan-out.
+        let isInstrument = hostedAudioUnitKind == .instrument || hostedAudioUnitKind == .generator
+        let instrumentLatency = isInstrument ? VisionPDC.latencySamples([hostedAudioUnit], sampleRate: sampleRate) : 0
+        var trackLatency: [Int: Int] = [:]
+        for index in projectTrackPDC.keys {
+            trackLatency[index] = VisionPDC.latencySamples(
+                [projectTrackFilters[index], projectTrackCrushers[index], projectTrackDrives[index],
+                 projectTrackDelays[index], projectTrackReverbs[index]],
+                sampleRate: sampleRate)
+        }
+        let stage1 = max(instrumentLatency, trackLatency.values.max() ?? 0)
+        liveSourcePDC.set(samples: stage1, sampleRate: sampleRate)
+        hostedInstrumentPDC.set(samples: stage1 - instrumentLatency, sampleRate: sampleRate)
+        for (index, pdc) in projectTrackPDC {
+            pdc.set(samples: stage1 - (trackLatency[index] ?? 0), sampleRate: sampleRate)
+        }
+        // Stage 2: align the master branch (shared FX + hosted effect) with both returns.
+        let effectLatency = isInstrument ? 0 : VisionPDC.latencySamples([hostedAudioUnit], sampleRate: sampleRate)
+        let masterLatency = effectLatency + VisionPDC.latencySamples(
+            [stockFilter, stockCrusher, stockDrive, eq, delay, reverb], sampleRate: sampleRate)
+        let returnALatency = VisionPDC.latencySamples([returnADelay], sampleRate: sampleRate)
+        let returnBLatency = VisionPDC.latencySamples([returnBReverb], sampleRate: sampleRate)
+        let stage2 = max(masterLatency, returnALatency, returnBLatency)
+        masterBranchPDC.set(samples: stage2 - masterLatency, sampleRate: sampleRate)
+        returnAPDC.set(samples: stage2 - returnALatency, sampleRate: sampleRate)
+        returnBPDC.set(samples: stage2 - returnBLatency, sampleRate: sampleRate)
+        pdcLatencySamples = stage1 + stage2
     }
 
     var inputNode: AVAudioInputNode { engine.inputNode }

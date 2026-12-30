@@ -35,6 +35,8 @@ public final class Transport {
     /// incoming notes at beat 0 when the user starts recording and immediately
     /// plays a controller.
     public var wallClockStartTime: TimeInterval = 0
+    /// Plug-in delay compensation: what you hear lags the sources by this much.
+    public var pdcSeconds: Double = 0
 
     public func play()  {
         anchorSampleTime = -1
@@ -65,7 +67,7 @@ public final class Transport {
 
     public func wallClockBeat() -> Double {
         guard isPlaying, wallClockStartTime > 0 else { return playStartBeat }
-        let seconds = max(0, Date.timeIntervalSinceReferenceDate - wallClockStartTime)
+        let seconds = max(0, Date.timeIntervalSinceReferenceDate - wallClockStartTime - pdcSeconds)
         if let map = tempoMap { return playStartBeat + map.beat(atSeconds: seconds) }
         return playStartBeat + seconds * tempo / 60.0
     }
@@ -92,6 +94,20 @@ final class TrackRenderState {
     var externalEffects: [AudioEffect] = []
     var nodes: [String: Automatable] = [:]
 
+    // Plug-in delay compensation (see DelayCompensation.swift)
+    var latency = 0
+    var sidechainProgramDelay: [UUID: Int] = [:]
+    var sidechainKeyDelay: [UUID: Int] = [:]
+    let outputDelay: StereoCompensationDelay
+    let sendDelays: CompensationDelayBank
+    let sidechainProgramDelays: CompensationDelayBank
+    let sidechainKeyDelays: CompensationDelayBank
+    let bypassDelays: CompensationDelayBank
+    let sendScratchL: UnsafeMutablePointer<Float>
+    let sendScratchR: UnsafeMutablePointer<Float>
+    let keyScratchL: UnsafeMutablePointer<Float>
+    let keyScratchR: UnsafeMutablePointer<Float>
+
     init(track: Track, instrument: Instrument, capacity: Int) {
         self.track = track
         self.instrument = instrument
@@ -100,9 +116,26 @@ final class TrackRenderState {
         self.scratchR = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
         self.scratchL.initialize(repeating: 0, count: capacity)
         self.scratchR.initialize(repeating: 0, count: capacity)
+        self.outputDelay = StereoCompensationDelay(blockCapacity: capacity)
+        self.sendDelays = CompensationDelayBank(blockCapacity: capacity)
+        self.sidechainProgramDelays = CompensationDelayBank(blockCapacity: capacity)
+        self.sidechainKeyDelays = CompensationDelayBank(blockCapacity: capacity)
+        self.bypassDelays = CompensationDelayBank(blockCapacity: capacity)
+        self.sendScratchL = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
+        self.sendScratchR = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
+        self.keyScratchL = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
+        self.keyScratchR = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
+        self.sendScratchL.initialize(repeating: 0, count: capacity)
+        self.sendScratchR.initialize(repeating: 0, count: capacity)
+        self.keyScratchL.initialize(repeating: 0, count: capacity)
+        self.keyScratchR.initialize(repeating: 0, count: capacity)
         if let a = instrument as? Automatable { nodes["instrument"] = a }
     }
-    deinit { scratchL.deallocate(); scratchR.deallocate() }
+    deinit {
+        scratchL.deallocate(); scratchR.deallocate()
+        sendScratchL.deallocate(); sendScratchR.deallocate()
+        keyScratchL.deallocate(); keyScratchR.deallocate()
+    }
 
     func rebuildEffects(sampleRate: Double) {
         // DeviceModel rows whose kind is a built-in instrument are rack/editor
@@ -170,6 +203,8 @@ final class ReturnRenderState {
     let scratchR: UnsafeMutablePointer<Float>
     let capacity: Int
     var meterPeak: Float = 0
+    /// PDC: summed latency of the return's effects (stock devices report 0).
+    var latency = 0
 
     init(bus: ReturnBus, capacity: Int, sampleRate: Double) {
         self.bus = bus
@@ -209,6 +244,13 @@ public final class AudioEngine {
     #endif
     public var metronomeEnabled = true
     public var playbackScope: PlaybackScope = .arrangement
+    /// Plug-in delay compensation. `pdcSamples` = M, the worst path latency to master.
+    public var pdcEnabled = true
+    public private(set) var pdcSamples = 0
+    private var pdcOrder: [TrackRenderState] = []
+    private var lastPDCCycleSampleTime: Double = -1
+    /// Sample time of the render cycle in progress (device automation under PDC).
+    private var currentCycleSampleTime: Double = 0
     public var metronomeVolume: Float = 0.55
     private var countInClickStartTime: TimeInterval? = nil
     private var countInClickBeats: Int = 0
@@ -375,7 +417,9 @@ public final class AudioEngine {
         states.removeAll()
         returnStates.removeAll()
 
-        for track in project.tracks {
+        // Sidechain sources are attached (and therefore pulled) before the tracks they
+        // key, so PDC-aligned key signals come from the same render cycle.
+        for track in sidechainSourcesFirst(project.tracks) {
             let instrument = makeInstrument(for: track)
             let state = TrackRenderState(track: track, instrument: instrument, capacity: maxFrames)
             state.rebuildEffects(sampleRate: sampleRate)
@@ -401,6 +445,9 @@ public final class AudioEngine {
             avEngine.connect(node, to: avEngine.mainMixerNode, format: stereoFormat)
         }
 
+
+        pdcOrder = sidechainSourcesFirst(project.tracks).compactMap { states[$0.id] }
+        lastPDCCycleSampleTime = -1
 
         let clickNode = AVAudioSourceNode(format: stereoFormat) { [weak self] isSilence, timestamp, frameCount, abl in
             guard let self else { isSilence.pointee = true; return noErr }
@@ -500,6 +547,14 @@ public final class AudioEngine {
         let L = state.scratchL, R = state.scratchR
         let track = state.track
 
+        // PDC: recompute path latencies once per render cycle (first source node pulled).
+        let cycleTime = timestamp.pointee.mSampleTime
+        if cycleTime != lastPDCCycleSampleTime {
+            lastPDCCycleSampleTime = cycleTime
+            currentCycleSampleTime = cycleTime
+            computeLatencies()
+        }
+
         // In Step Sequencer focus the Arrangement must be fully isolated. Earlier
         // fixes only stopped MIDI/audio clip scheduling, but frozen bounces and
         // hosted instruments on other tracks could still render their stale audio.
@@ -575,6 +630,67 @@ public final class AudioEngine {
     /// copied DeviceModel params when the engine rebuilt, so several stock
     /// devices looked alive in the UI but kept processing with stale/default
     /// values until a full rebuild.
+    // MARK: Plug-in delay compensation
+
+    /// Recompute per-track / per-return path latency and M. Plug-ins may change their
+    /// latency at runtime, so this runs every render cycle (cheap: a few additions).
+    @discardableResult
+    public func computeLatencies() -> Int {
+        guard pdcEnabled else {
+            for state in pdcOrder {
+                state.latency = 0
+                state.sidechainProgramDelay.removeAll(keepingCapacity: true)
+                state.sidechainKeyDelay.removeAll(keepingCapacity: true)
+            }
+            for r in returnStates.values { r.latency = 0 }
+            pdcSamples = 0
+            transport.pdcSeconds = 0
+            return 0
+        }
+        for state in pdcOrder {
+            state.sidechainProgramDelay.removeAll(keepingCapacity: true)
+            state.sidechainKeyDelay.removeAll(keepingCapacity: true)
+            let track = state.track
+            let frozen = track.frozen && track.bounced != nil
+            let scopedOut = playbackScope == .stepSequencer && !(track.kind.isStepEditable && track.useStepSequencer)
+            if frozen || scopedOut { state.latency = 0; continue }
+            var upstream = track.kind == .audio ? 0 : pdcLatency(of: state.instrument)
+            for (model, fx) in zip(state.effectModels, state.effects) {
+                guard model.sidechainEnabled, let sid = model.sidechainInputTrackID,
+                      fx is SidechainAudioEffect, let source = states[sid] else { continue }
+                if source.latency > upstream {
+                    state.sidechainProgramDelay[model.id] = source.latency - upstream
+                    upstream = source.latency
+                } else if upstream > source.latency {
+                    state.sidechainKeyDelay[model.id] = upstream - source.latency
+                }
+            }
+            for fx in state.externalEffects { upstream += pdcLatency(of: fx) }
+            state.latency = upstream
+        }
+        for r in returnStates.values {
+            var sum = 0
+            for fx in r.effects { sum += pdcLatency(of: fx) }
+            r.latency = sum
+        }
+        var worst = 0
+        for state in pdcOrder {
+            worst = max(worst, state.latency)
+            for send in state.track.sends where send.amount > 0.0001 {
+                if let r = returnStates[send.returnBusID] { worst = max(worst, state.latency + r.latency) }
+            }
+        }
+        pdcSamples = worst
+        transport.pdcSeconds = Double(worst) / max(1, sampleRate)
+        return worst
+    }
+
+    /// Timeline beat of the audio currently reaching a device `upstream` samples down the chain.
+    private func deviceBeat(upstream: Int, fallback: Double) -> Double {
+        guard transport.isPlaying, upstream > 0, transport.anchorSampleTime >= 0 else { return fallback }
+        return transport.beat(at: currentCycleSampleTime - Double(upstream))
+    }
+
     private func currentTempo(atBeat beat: Double) -> Double {
         if let map = transport.tempoMap { return map.bpm(atBeat: beat) }
         return transport.tempo
@@ -632,16 +748,28 @@ public final class AudioEngine {
                               L: UnsafeMutablePointer<Float>, R: UnsafeMutablePointer<Float>,
                               n: Int, abl: UnsafeMutablePointer<AudioBufferList>, runEffects: Bool,
                               automationBeat: Double) {
+        var upstream = (runEffects && track.kind != .audio) ? pdcLatency(of: state.instrument) : 0
         if runEffects {
             for (i, fx) in state.effects.enumerated() {
                 if i < state.effectModels.count {
                     let model = state.effectModels[i]
+                    if let pre = state.sidechainProgramDelay[model.id], pre > 0 {
+                        // PDC: hold the program back so it meets a later-arriving sidechain key.
+                        state.sidechainProgramDelays.line(model.id).process(inL: L, inR: R, outL: L, outR: R, frames: n, delay: pre)
+                        upstream += pre
+                    }
                     syncEffect(fx, from: model, atTempo: currentTempo(atBeat: automationBeat))
-                    applyDeviceAutomation(track.automationLanes, to: fx, model: model, atBeat: automationBeat)
+                    applyDeviceAutomation(track.automationLanes, to: fx, model: model, atBeat: deviceBeat(upstream: upstream, fallback: automationBeat))
                 }
                 guard !fx.bypassed else { continue }
                 if i < state.effectModels.count, let scID = state.effectModels[i].sidechainInputTrackID, state.effectModels[i].sidechainEnabled, let source = states[scID], let scfx = fx as? SidechainAudioEffect {
-                    scfx.processSidechain(L, R, sidechainL: UnsafePointer(source.scratchL), sidechainR: UnsafePointer(source.scratchR), frames: n)
+                    let model = state.effectModels[i]
+                    if let keyDelay = state.sidechainKeyDelay[model.id], keyDelay > 0 {
+                        state.sidechainKeyDelays.line(model.id).process(inL: source.scratchL, inR: source.scratchR, outL: state.keyScratchL, outR: state.keyScratchR, frames: n, delay: keyDelay)
+                        scfx.processSidechain(L, R, sidechainL: UnsafePointer(state.keyScratchL), sidechainR: UnsafePointer(state.keyScratchR), frames: n)
+                    } else {
+                        scfx.processSidechain(L, R, sidechainL: UnsafePointer(source.scratchL), sidechainR: UnsafePointer(source.scratchR), frames: n)
+                    }
                     continue
                 }
                 if i < state.effectMono.count && state.effectMono[i] {
@@ -653,9 +781,15 @@ public final class AudioEngine {
 
         if runEffects && !state.externalEffects.isEmpty {
             for (slot, fx) in zip(state.externalEffectSlots, state.externalEffects) {
-                applyExternalPluginAutomation(track.automationLanes, to: fx, nodeID: slot.nodeID, atBeat: automationBeat)
-                guard !fx.bypassed else { continue }
-                fx.process(L, R, frames: n)
+                let lat = pdcEnabled ? pdcLatency(of: fx) : 0
+                applyExternalPluginAutomation(track.automationLanes, to: fx, nodeID: slot.nodeID, atBeat: deviceBeat(upstream: upstream, fallback: automationBeat))
+                if !fx.bypassed {
+                    fx.process(L, R, frames: n)
+                } else if lat > 0 {
+                    // Latency-preserving bypass: toggling a plug-in never shifts the track in time.
+                    state.bypassDelays.line(slot.id).process(inL: L, inR: R, outL: L, outR: R, frames: n, delay: lat)
+                }
+                upstream += lat
             }
         }
 
@@ -672,7 +806,7 @@ public final class AudioEngine {
                 }
                 for (model, fx) in groupFX {
                     syncEffect(fx, from: model, atTempo: currentTempo(atBeat: automationBeat))
-                    applyDeviceAutomation(group.automationLanes, to: fx, model: model, atBeat: automationBeat)
+                    applyDeviceAutomation(group.automationLanes, to: fx, model: model, atBeat: deviceBeat(upstream: state.latency, fallback: automationBeat))
                     guard !model.bypassed && !fx.bypassed else { continue }
                     if model.mono {
                         for j in 0..<n { let m = (L[j] + R[j]) * 0.5; L[j] = m; R[j] = m }
@@ -696,14 +830,25 @@ public final class AudioEngine {
 
         // Send taps feed return buses. Post-fader sends follow channel volume/pan;
         // pre-fader sends use the already-processed device signal before fader.
+        let worst = pdcSamples
         for send in track.sends where send.amount > 0.0001 {
             guard let ret = returnStates[send.returnBusID] else { continue }
             let g = send.amount
             let sgL = send.preFader ? g : g * lGain
             let sgR = send.preFader ? g : g * rGain
-            for i in 0..<n {
-                ret.busL[i] += L[i] * sgL
-                ret.busR[i] += R[i] * sgR
+            let sendDelay = max(0, worst - ret.latency - state.latency)
+            if sendDelay > 0 || state.sendDelays.has(send.returnBusID) {
+                // PDC: the send arrives at master through the return, so it needs its own delay.
+                state.sendDelays.line(send.returnBusID).process(inL: L, inR: R, outL: state.sendScratchL, outR: state.sendScratchR, frames: n, delay: sendDelay)
+                for i in 0..<n {
+                    ret.busL[i] += state.sendScratchL[i] * sgL
+                    ret.busR[i] += state.sendScratchR[i] * sgR
+                }
+            } else {
+                for i in 0..<n {
+                    ret.busL[i] += L[i] * sgL
+                    ret.busR[i] += R[i] * sgR
+                }
             }
         }
 
@@ -712,10 +857,21 @@ public final class AudioEngine {
         if buffers.count >= 2,
            let lp = buffers[0].mData?.assumingMemoryBound(to: Float.self),
            let rp = buffers[1].mData?.assumingMemoryBound(to: Float.self) {
-            for i in 0..<n {
-                let l = L[i] * lGain, r = R[i] * rGain
-                lp[i] = l; rp[i] = r
-                let a = max(abs(l), abs(r)); if a > peak { peak = a }
+            let outputDelay = max(0, worst - state.latency)
+            if outputDelay > 0 || state.outputDelay.delay > 0 {
+                // PDC: delay this track so every path reaches master `worst` samples late.
+                state.outputDelay.process(inL: L, inR: R, outL: lp, outR: rp, frames: n, delay: outputDelay)
+                for i in 0..<n {
+                    let l = lp[i] * lGain, r = rp[i] * rGain
+                    lp[i] = l; rp[i] = r
+                    let a = max(abs(l), abs(r)); if a > peak { peak = a }
+                }
+            } else {
+                for i in 0..<n {
+                    let l = L[i] * lGain, r = R[i] * rGain
+                    lp[i] = l; rp[i] = r
+                    let a = max(abs(l), abs(r)); if a > peak { peak = a }
+                }
             }
         }
         state.meterPeak = state.meterPeak * 0.85 + peak * 0.15
@@ -1000,8 +1156,10 @@ public final class AudioEngine {
         if !transport.isPlaying && !countInActive { return }
         if !countInActive, countInStart != nil { countInClickStartTime = nil }
 
-        let blockBeat0 = transport.isPlaying ? transport.beat(at: startSample) : 0
-        let blockBeat1 = transport.isPlaying ? transport.beat(at: startSample + Double(frames)) : 0
+        // PDC: the mix reaches the output `pdcSamples` after the sources, so click there too.
+        let clickSample = startSample - Double(pdcSamples)
+        let blockBeat0 = transport.isPlaying ? transport.beat(at: clickSample) : 0
+        let blockBeat1 = transport.isPlaying ? transport.beat(at: clickSample + Double(frames)) : 0
         let pulledBoundary = (!countInActive && transport.isPlaying) ? ceil(blockBeat0 - 1.0e-9) : .infinity
         let shouldPullBoundary = pulledBoundary >= blockBeat0 && pulledBoundary < blockBeat1
 
@@ -1024,7 +1182,7 @@ public final class AudioEngine {
                 if i == 0, shouldPullBoundary {
                     beat = pulledBoundary
                 } else {
-                    beat = transport.beat(at: startSample + Double(i))
+                    beat = transport.beat(at: clickSample + Double(i))
                 }
             }
             let wholeBeat = floor(beat)
@@ -1102,6 +1260,7 @@ public final class AudioEngine {
     public func refreshDevices(for track: Track) {
         states[track.id]?.rebuildEffects(sampleRate: sampleRate)
         for state in returnStates.values { state.rebuildEffects(sampleRate: sampleRate) }
+        if let project { pdcOrder = sidechainSourcesFirst(project.tracks).compactMap { states[$0.id] } }
     }
 
     /// Route a live MIDI/UI note to a specific track's instrument.

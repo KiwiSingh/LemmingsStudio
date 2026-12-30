@@ -1,6 +1,6 @@
-param(
-    [ValidateSet("cpu", "directml", "cuda", "qnn", "openvino")]
-    [string]$Backend = "directml",
+﻿param(
+    [ValidateSet("auto", "cpu", "directml", "cuda", "qnn", "openvino")]
+    [string]$Backend = "auto",
     [string]$Python = "python",
     [ValidateSet("win-x64", "win-arm64", "auto")]
     [string]$Runtime = "auto",
@@ -192,11 +192,23 @@ stemReason=$Reason
 }
 
 
+if ($Backend -eq "auto") {
+    # Demucs runs on PyTorch: CUDA when an NVIDIA GPU is present, otherwise CPU.
+    $gpuNames = @()
+    try { $gpuNames = @(Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEach-Object { $_.Name }) } catch {}
+    $Backend = if (($gpuNames -join " ") -match "NVIDIA") { "cuda" } else { "cpu" }
+    Write-Host "Auto-selected backend: $Backend (GPUs: $($gpuNames -join ', '))"
+}
+
 $root = Join-Path $env:LOCALAPPDATA "LemmingsStudio"
 $backendRoot = Join-Path $root "Backends"
 $venv = Join-Path $backendRoot $Backend
 $stamp = Join-Path $venv "lemmings-backend-$Backend.txt"
+# Python build layout: {app}\_internal\scripts\setup-backend.ps1 with the manifest in {app}.
 $appRoot = Split-Path $PSScriptRoot -Parent
+foreach ($candidate in @((Split-Path $PSScriptRoot -Parent), (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent))) {
+    if ($candidate -and (Test-Path (Join-Path $candidate "windows-build-manifest.json"))) { $appRoot = $candidate; break }
+}
 $Python = Resolve-PythonForRuntime
 $bundledModelCache = Join-Path $appRoot "model-cache"
 $torchHome = if ($env:TORCH_HOME) { $env:TORCH_HOME } else { Join-Path $env:USERPROFILE ".cache\torch" }
@@ -223,7 +235,7 @@ Write-Host "Python: $pyVersion ($pythonMachine) at $Python"
 
 $minor = Get-PythonMinorForExe $Python
 if ([int]$minor -lt 10 -or [int]$minor -gt 12) {
-    Write-Warn "Python 3.10–3.12 is recommended for audio/ML packages. You are using $pyVersion."
+    Write-Warn "Python 3.10-3.12 is recommended for audio/ML packages. You are using $pyVersion."
 }
 
 $isWindowsArm64Python = ($IsWindows -or $env:OS -eq "Windows_NT") -and ($pythonMachine -eq "arm64" -or $pythonMachine -eq "aarch64")
@@ -439,14 +451,9 @@ if ($demucsCapable) {
     Write-BackendCapability "unavailable" $stemReason
 }
 
-Write-Step "Verifying accelerator selection"
-$backendDir = Join-Path (Split-Path $PSScriptRoot -Parent) "backend"
-$runner = Join-Path $backendDir "stem_runner.py"
-if (Test-Path $runner) {
-    & $venvPython $runner --probe $Backend
-} else {
-    Write-Warn "stem_runner.py not found next to scripts; provider probe skipped."
-}
+Write-Step "Verifying Demucs import"
+& $venvPython -c "import demucs, torch; print('demucs OK - torch', torch.__version__, '- cuda', torch.cuda.is_available())"
+if ($LASTEXITCODE -ne 0) { Write-Warn "Demucs import check failed; stem splitting will report the error in-app." }
 
 Write-Step "Backend setup complete"
 Write-Host "Venv Python: $venvPython"
